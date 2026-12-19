@@ -2,20 +2,18 @@
     "version": "0.2.0",
     "configurations": [
         {
-            "name": "Spaghetti Bandit (Platformer)",
+            "name": "Spaghetti Bandit",
             "type": "debugpy",
             "request": "launch",
-            "program": "${workspaceFolder}/platformer.py",
-            "python": "${workspaceFolder}/venv/bin/python",
+            "program": "${workspaceFolder}/game.py",
             "console": "integratedTerminal",
             "cwd": "${workspaceFolder}"
         },
         {
-            "name": "Spaghetti Bandit (Original / Ursina)",
+            "name": "Smoke tests",
             "type": "debugpy",
             "request": "launch",
-            "program": "${workspaceFolder}/game.py",
-            "python": "${workspaceFolder}/venv/bin/python",
+            "program": "${workspaceFolder}/tests/test_smoke.py",
             "console": "integratedTerminal",
             "cwd": "${workspaceFolder}"
         }
