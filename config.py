@@ -1,6 +1,27 @@
-CAMERA_OFFSET = 20
+"""Tunable constants. World units are 'metres'; 1 unit = PPU screen pixels."""
+
+# ── Display ────────────────────────────────────────────────────────────────
+SCREEN_W = 1280
+SCREEN_H = 720
+PPU      = 18          # pixels per world unit (matches the old Ursina fov=40 view)
+
+# ── Simulation ─────────────────────────────────────────────────────────────
+# Physics runs at a fixed rate so run times and movement are identical at any
+# frame rate (important for a game built around comparing times).
+PHYSICS_DT = 1.0 / 120.0
+
+# ── World ──────────────────────────────────────────────────────────────────
+CAMERA_OFFSET = 20     # camera sits this far ahead of the player (world units)
 GROUND_Y      = -18.0
 GRAPPLE_RANGE = 30
+
+# ── Player hitbox ──────────────────────────────────────────────────────────
+PLAYER_HIT_W = 1.2     # hitbox width; height follows the (ducking) sprite height
+
+# ── Level content toggles ──────────────────────────────────────────────────
+# The old Ursina build never spawned the 'cars' listed in level_data.py.
+# Flip this on to spawn them (they are lethal from the side, solid from above).
+SPAWN_CARS = False
 
 
 class Config:

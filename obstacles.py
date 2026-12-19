@@ -1,188 +1,127 @@
 """
-Obstacles and grapple anchors: Car, Coin, Helicopter.
+Obstacles and grapple anchors: Car, Coin, Helicopter, LaunchPoint.
 All are placed at explicit world positions (no auto-scrolling).
 """
 import math
 import random
-from ursina import *
+
+import pygame
+
+import render
 import state
 from config import GROUND_Y, GRAPPLE_RANGE
+from entity import Entity
 
 
 # ── Car ────────────────────────────────────────────────────────────────────
 CAR_DEFS = [
-    (1.8, 0.9,  color.rgb32(140, 140, 220)),  # small
-    (2.8, 1.2,  color.rgb32(100, 190, 100)),  # medium
-    (3.8, 1.5,  color.rgb32(210, 150,  70)),  # large
-    (5.2, 2.3,  color.rgb32(210,  70,  70)),  # truck
+    (1.8, 0.9, (140, 140, 220)),   # small
+    (2.8, 1.2, (100, 190, 100)),   # medium
+    (3.8, 1.5, (210, 150,  70)),   # large
+    (5.2, 2.3, (210,  70,  70)),   # truck
 ]
 
 
 class Car(Entity):
+    name = 'car'
+
     def __init__(self, x):
-        w, h, col = random.choice(CAR_DEFS)
-        super().__init__(
-            model='quad', color=col,
-            scale=(w, h),
-            position=(x, GROUND_Y + 0.5 + h / 2, 0),
-            collider='box', name='car'
-        )
-        # Wheels in normalised local space
+        w, h, self.colour = random.choice(CAR_DEFS)
+        super().__init__(x, GROUND_Y + 0.5 + h / 2, w, h)
+
+    def draw(self, surf):
+        if not render.on_screen(self.x, self.w / 2):
+            return
+        pygame.draw.rect(surf, self.colour, render.world_rect(self.x, self.y, self.w, self.h))
         for wx in (-0.28, 0.28):
-            Entity(parent=self, model='quad', color=color.dark_gray,
-                   scale=(0.14, 0.2), position=(wx, -0.42, -0.01))
+            pygame.draw.rect(surf, (64, 64, 64), render.world_rect(
+                self.x + wx * self.w, self.y - 0.42 * self.h, 0.14 * self.w, 0.2 * self.h))
 
 
 # ── Coin ───────────────────────────────────────────────────────────────────
 class Coin(Entity):
+    name = 'coin'
+
     def __init__(self, x, y):
+        super().__init__(x, y, 0.65, 0.65)
         self.base_y = y
         self.bob_t  = random.uniform(0, math.tau)
-        super().__init__(
-            model='quad', color=color.yellow,
-            scale=(0.65, 0.65),
-            position=(x, y, 0),
-            collider='box', name='coin'
-        )
 
-    def update(self):
-        if state.paused or not state.game_running:
-            return
-        self.bob_t += time.dt * 3
+    def update(self, dt):
+        self.bob_t += dt * 3
         self.y      = self.base_y + math.sin(self.bob_t) * 0.25
 
-
-# ── Helicopter timing circle helpers ───────────────────────────────────────
-_HELI_INNER_R   = 0.2    # world-space radius of the inner static dot
-_HELI_OUTER_MAX = 3.5    # world-space radius of the outer ring when player is far
-_HELI_DETECT    = 50.0   # distance at which outer ring is at its maximum size
-
-
-def _disc_mesh(segments=24):
-    verts = [Vec3(0, 0, 0)]
-    for i in range(segments):
-        a = math.tau * i / segments
-        verts.append(Vec3(math.cos(a) * 0.5, math.sin(a) * 0.5, 0))
-    tris = []
-    for i in range(segments):
-        tris += [0, i + 1, (i + 1) % segments + 1]
-    return Mesh(vertices=verts, triangles=tris)
+    def draw(self, surf):
+        if not render.on_screen(self.x, self.w / 2):
+            return
+        render.draw_circle(surf, (255, 215, 0), self.x, self.y, self.w / 2)
+        render.draw_circle(surf, (200, 150, 0), self.x, self.y, self.w / 2, 2)
 
 
-def _ring_mesh(segments=36):
-    verts = [Vec3(math.cos(math.tau * i / segments) * 0.5,
-                  math.sin(math.tau * i / segments) * 0.5, 0)
-             for i in range(segments + 1)]
-    return Mesh(vertices=verts, mode='line', thickness=2)
+# ── Grapple anchors share a timing-ring helper ─────────────────────────────
+_ANCHOR_INNER_R = 0.2    # radius of the inner static dot
+_ANCHOR_OUTER_MAX = 3.5  # radius of the outer ring when the player is far away
+_ANCHOR_DETECT  = 50.0   # distance at which the outer ring is at its maximum size
+
+
+class _Anchor(Entity):
+    ring_colour = (255, 255, 255)
+    bob_speed   = 3.0
+    bob_amp     = 0.15
+
+    def __init__(self, x, y, w, h):
+        super().__init__(x, y, w, h)
+        self.base_y = y
+        self.bob_t  = 0.0
+        self.ring_r = _ANCHOR_OUTER_MAX
+
+    def update(self, dt):
+        self.bob_t += dt * self.bob_speed
+        self.y      = self.base_y + math.sin(self.bob_t) * self.bob_amp
+
+        # Outer ring shrinks onto the inner dot as the player enters grapple range
+        p = state.player
+        dist = math.hypot(p.x - self.x, p.y - self.y)
+        t = max(0.0, min(1.0, (dist - GRAPPLE_RANGE) / (_ANCHOR_DETECT - GRAPPLE_RANGE)))
+        self.ring_r = _ANCHOR_INNER_R + t * (_ANCHOR_OUTER_MAX - _ANCHOR_INNER_R)
+
+    def draw_rings(self, surf):
+        render.draw_circle(surf, (255, 255, 255), self.x, self.y, _ANCHOR_INNER_R)
+        render.draw_circle(surf, self.ring_colour, self.x, self.y, self.ring_r, 2)
 
 
 # ── Helicopter ─────────────────────────────────────────────────────────────
-class Helicopter(Entity):
-    _SW = 3.0   # body scale x
-    _SH = 1.2   # body scale y
+class Helicopter(_Anchor):
+    name = 'helicopter'
 
     def __init__(self, x, y):
-        self.base_y = y
-        self.bob_t  = 0.0
-        super().__init__(
-            model='quad', color=color.rgb32(90, 55, 25),   # dark brown
-            scale=(self._SW, self._SH),
-            position=(x, y, 0),
-            name='helicopter',
-            unlit=True,
-        )
-        # Rotor blade
-        Entity(parent=self, model='quad', color=color.rgb32(60, 60, 60),
-               scale=(1.3, 0.07), position=(0, 0.55, -0.01))
+        super().__init__(x, y, 3.0, 1.2)
 
-        # Inner static dot — small square marker, sits in front of the body
-        ir = _HELI_INNER_R
-        self._inner = Entity(
-            parent=self,
-            model=_disc_mesh(),
-            color=color.white,
-            scale=(2 * ir / self._SW, 2 * ir / self._SH, 1),
-            position=(0, 0, -0.05),
-            unlit=True,
-        )
-
-        # Outer reactive ring — in front of body so it's always visible
-        self._outer = Entity(
-            parent=self,
-            model=_ring_mesh(),
-            color=color.white,
-            scale=(2 * _HELI_OUTER_MAX / self._SW,
-                   2 * _HELI_OUTER_MAX / self._SH, 1),
-            position=(0, 0, -0.1),
-            unlit=True,
-        )
-
-    def update(self):
-        if state.paused or not state.game_running:
+    def draw(self, surf):
+        if not render.on_screen(self.x, _ANCHOR_OUTER_MAX + self.w / 2):
             return
-        self.bob_t += time.dt * 3
-        self.y      = self.base_y + math.sin(self.bob_t) * 0.15
-
-        # Shrink outer ring as player closes in on grapple range
-        dist = math.sqrt((state.player.x - self.x) ** 2 +
-                         (state.player.y - self.y) ** 2)
-        t = max(0.0, min(1.0,
-                (dist - GRAPPLE_RANGE) / (_HELI_DETECT - GRAPPLE_RANGE)))
-        r = _HELI_INNER_R + t * (_HELI_OUTER_MAX - _HELI_INNER_R)
-        self._outer.scale = (2 * r / self._SW, 2 * r / self._SH, 1)
+        pygame.draw.rect(surf, (90, 55, 25), render.world_rect(self.x, self.y, self.w, self.h))
+        pygame.draw.rect(surf, (60, 60, 60),
+                         render.world_rect(self.x, self.y + 0.55 * self.h, 1.3 * self.w, 0.1))
+        self.draw_rings(surf)
 
 
-# ── Launch Point ────────────────────────────────────────────────────────────
-class LaunchPoint(Entity):
-    _SW = 2.0   # body scale x
-    _SH = 0.5   # body scale y — flat pad shape
+# ── Launch Point ───────────────────────────────────────────────────────────
+class LaunchPoint(_Anchor):
+    name = 'launch_point'
+    ring_colour = (255, 180, 50)
+    bob_speed   = 2.0
+    bob_amp     = 0.1
 
     def __init__(self, x, y):
-        self.base_y = y
-        self.bob_t  = 0.0
-        super().__init__(
-            model='quad', color=color.rgb32(220, 120, 20),   # orange
-            scale=(self._SW, self._SH),
-            position=(x, y, 0),
-            name='launch_point',
-            unlit=True,
-        )
-        # Chevron arrow pointing right — suggests launch direction
-        Entity(parent=self, model='quad', color=color.rgb32(255, 220, 50),
-               scale=(0.5, 0.5), position=(0, 0, -0.01), rotation_z=45)
+        super().__init__(x, y, 2.0, 0.5)
 
-        # Inner static dot
-        ir = _HELI_INNER_R
-        self._inner = Entity(
-            parent=self,
-            model=_disc_mesh(),
-            color=color.white,
-            scale=(2 * ir / self._SW, 2 * ir / self._SH, 1),
-            position=(0, 0, -0.05),
-            unlit=True,
-        )
-
-        # Outer reactive ring
-        self._outer = Entity(
-            parent=self,
-            model=_ring_mesh(),
-            color=color.rgb32(255, 180, 50),   # orange-yellow ring
-            scale=(2 * _HELI_OUTER_MAX / self._SW,
-                   2 * _HELI_OUTER_MAX / self._SH, 1),
-            position=(0, 0, -0.1),
-            unlit=True,
-        )
-
-    def update(self):
-        if state.paused or not state.game_running:
+    def draw(self, surf):
+        if not render.on_screen(self.x, _ANCHOR_OUTER_MAX + self.w / 2):
             return
-        self.bob_t += time.dt * 2
-        self.y      = self.base_y + math.sin(self.bob_t) * 0.1
-
-        # Shrink outer ring as player closes in on grapple range
-        dist = math.sqrt((state.player.x - self.x) ** 2 +
-                         (state.player.y - self.y) ** 2)
-        t = max(0.0, min(1.0,
-                (dist - GRAPPLE_RANGE) / (_HELI_DETECT - GRAPPLE_RANGE)))
-        r = _HELI_INNER_R + t * (_HELI_OUTER_MAX - _HELI_INNER_R)
-        self._outer.scale = (2 * r / self._SW, 2 * r / self._SH, 1)
+        pygame.draw.rect(surf, (220, 120, 20), render.world_rect(self.x, self.y, self.w, self.h))
+        # Chevron pointing right — suggests launch direction
+        pts = [(self.x - 0.25, self.y + 0.25), (self.x + 0.25, self.y), (self.x - 0.25, self.y - 0.25)]
+        pygame.draw.polygon(surf, (255, 220, 50),
+                            [(render.sx(px), render.sy(py)) for px, py in pts])
+        self.draw_rings(surf)

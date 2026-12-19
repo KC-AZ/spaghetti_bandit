@@ -9,8 +9,6 @@ pyinstaller ^
   --add-data "idle.png;." ^
   --add-data "jump.png;." ^
   --add-data "run.png;." ^
-  --collect-all ursina ^
-  --collect-all panda3d ^
   game.py
 
 echo.

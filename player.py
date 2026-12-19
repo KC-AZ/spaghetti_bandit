@@ -1,41 +1,83 @@
 """
-Player entity: movement, jump, grapple swing, animation, collision.
+Player: movement, jump, grapple swing, animation, collision.
 Controls: A/D = walk, S = duck, Space = jump, Shift = grapple, F = parry
+
+The physics is a straight port of the old Ursina version; only rendering,
+input and collision plumbing changed.
 """
 import math
-from ursina import *
+
+import pygame
+
+import render
 import state
-from config import Config, GROUND_Y, GRAPPLE_RANGE
+from config import Config, GROUND_Y, GRAPPLE_RANGE, PLAYER_HIT_W, PPU
+
+SPRITE_W = 3.0      # drawn sprite width in world units
+STAND_H  = 3.0      # standing sprite / hitbox height
+DUCK_H   = 1.5
 
 
-class Player(Entity):
+class Input:
+    """Held-key snapshot for one frame."""
+    walk = 0         # -1 left, 0 none, +1 right
+    duck = False
+
+
+# ── Sprite sheets ──────────────────────────────────────────────────────────
+_SHEETS = {          # name: (file, frame count)
+    'idle':    ('idle.png', 10),
+    'running': ('run.png',   8),
+    'jumping': ('jump.png',  6),
+}
+_FRAME_FRAC = 0.9    # use the central 90% of each cell (trims bleed from neighbours)
+_frames = {}         # anim -> [Surface]
+_tinted = {}         # (anim, frame, flip, duck, tint) -> Surface
+
+
+def load_sprites():
+    _frames.clear()
+    _tinted.clear()
+    for anim, (fname, n) in _SHEETS.items():
+        sheet = pygame.image.load(render.asset(fname)).convert_alpha()
+        cell  = sheet.get_width() / n
+        pad   = cell * (1 - _FRAME_FRAC) / 2
+        w     = int(cell * _FRAME_FRAC)
+        _frames[anim] = [
+            sheet.subsurface(pygame.Rect(round(i * cell + pad), 0, w, sheet.get_height())).copy()
+            for i in range(n)
+        ]
+
+
+def _sprite(anim, frame, flip, duck, tint):
+    key = (anim, frame, flip, duck, tint)
+    surf = _tinted.get(key)
+    if surf is None:
+        src  = _frames[anim][frame]
+        size = (round(SPRITE_W * PPU), round((DUCK_H if duck else STAND_H) * PPU))
+        surf = pygame.transform.scale(src, size)      # nearest-neighbour keeps pixel art crisp
+        if flip:
+            surf = pygame.transform.flip(surf, True, False)
+        if tint != (255, 255, 255):
+            surf.fill(tint + (255,), special_flags=pygame.BLEND_RGBA_MULT)
+        _tinted[key] = surf
+    return surf
+
+
+class Player:
+    name = 'player'
+
     def __init__(self):
-        super().__init__(
-            model='quad',
-            texture=load_texture('idle.png'),
-            scale=(3, 3),
-            position=(0, GROUND_Y + 2.0),
-            collider='box',
-            name='player',
-            z=0
-        )
-        _bbox = [Vec3(-.2, -.5, 0), Vec3(.2, -.5, 0), Vec3(.2, .5, 0), Vec3(-.2, .5, 0), Vec3(-.2, -.5, 0)]
-        Entity(parent=self, model=Mesh(vertices=_bbox, mode='line', thickness=2),
-               color=color.lime, unlit=True, z=-0.05)
+        self.x = 0.0
+        self.y = GROUND_Y + 2.0
+        self.scale_y = STAND_H
 
-        self.textures = {
-            'idle':    load_texture('idle.png'),
-            'running': load_texture('run.png'),
-            'jumping': load_texture('jump.png'),
-        }
-        self.frame_counts = {'idle': 10, 'running': 8, 'jumping': 6}
-        self.frame_frac   = 0.9
-
+        # Animation
         self.anim_state    = 'idle'
         self.current_frame = 0
         self.anim_timer    = 0.0
         self.anim_speed    = 0.09
-        self._apply_frame()
+        self.tint          = (255, 255, 255)
 
         # Physics
         self.vel_x           = 0.0
@@ -49,38 +91,63 @@ class Player(Entity):
         self.coyote_timer    = 0.0
 
         # Grapple
-        self.grappling        = False
-        self.grapple_anchor   = None
-        self.rope_length      = 0.0
-        self.rope_taut        = False
-        self.swing_angle      = 0.0
-        self.angular_vel      = 0.0
-        self.entry_vel_x      = 0.0
-        self.min_swing_y      = 0.0
+        self.grappling         = False
+        self.grapple_anchor    = None
+        self.rope_length       = 0.0
+        self.rope_taut         = False
+        self.swing_angle       = 0.0
+        self.angular_vel       = 0.0
+        self.entry_vel_x       = 0.0
+        self.min_swing_y       = 0.0
         self.grapple_is_launch = False
-        self.launch_dir        = (1.0, 0.0)  # normalized (dx, dy) toward anchor
+        self.launch_dir        = (1.0, 0.0)   # normalised (dx, dy) toward anchor
 
         # Parry
         self.parry_active   = False
         self.parry_timer    = 0.0
         self.parry_cooldown = 0.0
 
-    # ── Animation ──────────────────────────────────────────────────────────
-    def _apply_frame(self):
-        n       = self.frame_counts[self.anim_state]
-        seg     = 1.0 / n
-        padding = seg * (1 - self.frame_frac) / 2
-        self.texture_scale  = (seg * self.frame_frac, 1)
-        self.texture_offset = (self.current_frame * seg + padding, 0)
+    # ── Geometry ───────────────────────────────────────────────────────────
+    @property
+    def hit_w(self):
+        return PLAYER_HIT_W
 
+    def _floor(self):
+        return GROUND_Y + 0.5 + self.scale_y / 2
+
+    def reset(self):
+        """Put the player back at the start line, ready to run."""
+        self.scale_y   = STAND_H
+        self.x         = 0.0
+        self.y         = self._floor()
+        self.vel_x     = 0.0
+        self.vel_y     = 0.0
+        self.on_ground = True
+        self.ducking   = False
+        self.face_dir  = 1
+        self.alive     = True
+        self.grappling         = False
+        self.grapple_anchor    = None
+        self.grapple_is_launch = False
+        self.rope_taut         = False
+        self.jumps_remaining   = 2
+        self.jump_buffer       = 0.0
+        self.coyote_timer      = 0.0
+        self.parry_active      = False
+        self.parry_timer       = 0.0
+        self.parry_cooldown    = 0.0
+        self.tint              = (255, 255, 255)
+        self.anim_state        = 'idle'
+        self.current_frame     = 0
+        self.anim_timer        = 0.0
+
+    # ── Animation ──────────────────────────────────────────────────────────
     def _set_anim(self, anim):
         if anim == self.anim_state:
             return
         self.anim_state    = anim
         self.current_frame = 0
         self.anim_timer    = 0.0
-        self.texture       = self.textures[anim]
-        self._apply_frame()
 
     # ── Parry ──────────────────────────────────────────────────────────────
     def do_parry(self):
@@ -90,27 +157,26 @@ class Player(Entity):
         self.parry_timer    = 1.5
         self.parry_cooldown = 3.0
 
-    def _update_parry(self):
+    def _update_parry(self, dt):
         if self.parry_cooldown > 0:
-            self.parry_cooldown = max(0.0, self.parry_cooldown - time.dt)
+            self.parry_cooldown = max(0.0, self.parry_cooldown - dt)
         if self.parry_active:
-            self.color = color.cyan
-            self.parry_timer -= time.dt
+            self.tint = (0, 255, 255)
+            self.parry_timer -= dt
             if self.parry_timer <= 0:
                 self.parry_active = False
             else:
                 for proj in list(state.drone_projectiles):
-                    if distance(self.position, proj.position) < 4:
-                        proj.dir = -proj.dir
-                        proj.color = color.red
+                    if math.hypot(self.x - proj.x, self.y - proj.y) < 4:
+                        proj.reflect()
         elif self.parry_cooldown > 0:
-            self.color = color.rgb32(160, 160, 160)   # grey = on cooldown
+            self.tint = (160, 160, 160)     # grey = on cooldown
         else:
-            self.color = color.white                   # white = ready
+            self.tint = (255, 255, 255)     # white = ready
 
     # ── Jump ───────────────────────────────────────────────────────────────
     def _execute_jump(self, bhop=False):
-        self.vel_y           = Config.DOUBLE_JUMP_FORCE if self.jumps_remaining == 1 else Config.JUMP_FORCE
+        self.vel_y = Config.DOUBLE_JUMP_FORCE if self.jumps_remaining == 1 else Config.JUMP_FORCE
         self.jumps_remaining -= 1
         if bhop:
             boost      = Config.BHOP_BOOST * (1.0 - self.vel_x / Config.BHOP_MAX_VEL_X)
@@ -127,19 +193,14 @@ class Player(Entity):
             self._execute_jump()
 
     # ── Duck ───────────────────────────────────────────────────────────────
-    def _handle_duck(self):
-        want_duck = held_keys['s'] and self.on_ground and not self.grappling
+    def _handle_duck(self, inp):
+        want_duck = inp.duck and self.on_ground and not self.grappling
         if want_duck == self.ducking:
             return
-        self.ducking = want_duck
-        if self.ducking:
-            self.scale_y = 1.5
-            if self.on_ground:
-                self.y = GROUND_Y + 0.5 + 0.75    # GROUND_Y + 0.5 + scale_y/2
-        else:
-            self.scale_y = 3.0
-            if self.on_ground:
-                self.y = GROUND_Y + 0.5 + 1.5     # GROUND_Y + 0.5 + scale_y/2
+        self.ducking  = want_duck
+        self.scale_y  = DUCK_H if self.ducking else STAND_H
+        if self.on_ground:
+            self.y = self._floor()
 
     # ── Grapple ────────────────────────────────────────────────────────────
     def start_grapple(self):
@@ -151,7 +212,7 @@ class Player(Entity):
                 continue
             if ent.x <= self.x:
                 continue
-            d = distance(self.position, ent.position)
+            d = math.hypot(self.x - ent.x, self.y - ent.y)
             if d < best_d:
                 best_d, best = d, ent
         if best is None:
@@ -163,7 +224,7 @@ class Player(Entity):
         if self.grapple_is_launch:
             dx = best.x - self.x
             dy = best.y - self.y
-            mag = math.sqrt(dx * dx + dy * dy) or 1.0
+            mag = math.hypot(dx, dy) or 1.0
             self.launch_dir = (dx / mag, dy / mag)
 
         if self.on_ground and self.grapple_is_launch:
@@ -205,8 +266,7 @@ class Player(Entity):
             self.vel_y       = 0.0
             self.rope_taut   = True
             # Nudge above floor so the ground clamp doesn't release us this frame
-            floor = GROUND_Y + 0.5 + self.scale_y / 2
-            self.y = max(self.y, floor + 0.15)
+            self.y = max(self.y, self._floor() + 0.15)
         else:
             self.rope_taut = False   # rope starts slack; vel_x/vel_y untouched
 
@@ -230,22 +290,21 @@ class Player(Entity):
         self.rope_taut         = False
         self.grapple_anchor    = None
         self.grapple_is_launch = False
-        state.clear_rope()
 
     # ── Update ─────────────────────────────────────────────────────────────
-    def update(self):
-        if not self.alive or not state.game_running or state.paused:
+    def update(self, dt, inp):
+        if not self.alive:
             return
 
-        self._handle_duck()
+        self._handle_duck(inp)
 
         if self.grappling:
-            self._swing_update()
+            self._swing_update(dt)
         else:
-            self._gravity_update()
+            self._gravity_update(dt, inp)
 
         # Ground clamp
-        floor = GROUND_Y + 0.5 + self.scale_y / 2
+        floor = self._floor()
         if self.y <= floor:
             self.y               = floor
             self.vel_y           = 0.0
@@ -259,18 +318,18 @@ class Player(Entity):
                 self._execute_jump(bhop=True)
         else:
             self.on_ground    = False
-            self.coyote_timer = max(0.0, self.coyote_timer - time.dt)
-            self.jump_buffer  = max(0.0, self.jump_buffer  - time.dt)
+            self.coyote_timer = max(0.0, self.coyote_timer - dt)
+            self.jump_buffer  = max(0.0, self.jump_buffer  - dt)
             if self.coyote_timer > 0 and self.jump_buffer > 0 and not self.grappling:
                 self.jump_buffer  = 0.0
                 self.coyote_timer = 0.0
                 self._execute_jump(bhop=True)
 
-        self._update_parry()
+        self._update_parry(dt)
         self._check_hits()
 
         # Animation
-        walk_input = (held_keys['d'] - held_keys['a']) if not self.grappling else 0
+        walk_input = inp.walk if not self.grappling else 0
         if self.grappling or not self.on_ground:
             anim = 'jumping'
         elif abs(walk_input) > 0 or self.vel_x > 0.5:
@@ -279,36 +338,34 @@ class Player(Entity):
             anim = 'idle'
         self._set_anim(anim)
 
-        self.anim_timer += time.dt
+        self.anim_timer += dt
         if self.anim_timer >= self.anim_speed:
-            self.current_frame  = (self.current_frame + 1) % self.frame_counts[self.anim_state]
-            self.anim_timer    -= self.anim_speed
-            self._apply_frame()
+            self.current_frame = (self.current_frame + 1) % len(_frames[self.anim_state])
+            self.anim_timer   -= self.anim_speed
 
-    def _gravity_update(self):
-        self.vel_y -= Config.GRAVITY * time.dt
+    def _gravity_update(self, dt, inp):
+        self.vel_y -= Config.GRAVITY * dt
         if self.vel_y < 0:
-            self.vel_y -= Config.GRAVITY * (Config.FALL_MULT - 1) * time.dt
-        self.y += self.vel_y * time.dt
+            self.vel_y -= Config.GRAVITY * (Config.FALL_MULT - 1) * dt
+        self.y += self.vel_y * dt
 
         # Horizontal: walk input + bhop momentum
-        walk_input = held_keys['d'] - held_keys['a']
+        walk_input = inp.walk
         speed      = Config.DUCK_SPEED if self.ducking else Config.WALK_SPEED
-        self.x    += walk_input * speed * time.dt
+        self.x    += walk_input * speed * dt
 
         # Update facing direction from walk input
         if walk_input > 0:
             self.face_dir = 1
         elif walk_input < 0:
             self.face_dir = -1
-        self.scale_x = self.face_dir * abs(self.scale_x)
 
         # Bhop momentum drag
         drag       = Config.GROUND_FRICTION if self.on_ground else Config.GRAPPLE_X_DRAG
-        self.vel_x = max(0.0, self.vel_x - self.vel_x * drag * time.dt)
-        self.x    += self.vel_x * time.dt
+        self.vel_x = max(0.0, self.vel_x - self.vel_x * drag * dt)
+        self.x    += self.vel_x * dt
 
-    def _swing_update(self):
+    def _swing_update(self, dt):
         anchor = self.grapple_anchor
         if not anchor or not anchor.enabled:
             self.release_grapple()
@@ -316,16 +373,16 @@ class Player(Entity):
 
         if not self.rope_taut:
             # Slack phase: free flight under gravity — velocity fully preserved
-            self.vel_y -= Config.GRAVITY * time.dt
+            self.vel_y -= Config.GRAVITY * dt
             if self.vel_y < 0:
-                self.vel_y -= Config.GRAVITY * (Config.FALL_MULT - 1) * time.dt
-            self.x += self.vel_x * time.dt
-            self.y += self.vel_y * time.dt
-            self.vel_x = max(0.0, self.vel_x - self.vel_x * Config.GRAPPLE_X_DRAG * time.dt)
+                self.vel_y -= Config.GRAVITY * (Config.FALL_MULT - 1) * dt
+            self.x += self.vel_x * dt
+            self.y += self.vel_y * dt
+            self.vel_x = max(0.0, self.vel_x - self.vel_x * Config.GRAPPLE_X_DRAG * dt)
 
             dx = self.x - anchor.x
             dy = self.y - anchor.y
-            dist = math.sqrt(dx * dx + dy * dy)
+            dist = math.hypot(dx, dy)
             if dist >= self.rope_length:
                 # Rope snaps taut — convert velocity to angular now
                 self.rope_length = dist
@@ -342,16 +399,14 @@ class Player(Entity):
                 self.vel_x       = 0.0
                 self.vel_y       = 0.0
                 self.rope_taut   = True
-            state.update_rope(self, anchor)
             return
 
         # Taut — launch point: fast reel-in, fire when player reaches anchor
         if self.grapple_is_launch:
             self.rope_length = max(Config.LAUNCH_TRIGGER_DIST,
-                                   self.rope_length - Config.LAUNCH_REEL_SPEED * time.dt)
+                                   self.rope_length - Config.LAUNCH_REEL_SPEED * dt)
             self.x = anchor.x + self.rope_length * math.cos(self.swing_angle)
             self.y = anchor.y + self.rope_length * math.sin(self.swing_angle)
-            state.update_rope(self, anchor)
             if self.rope_length <= Config.LAUNCH_TRIGGER_DIST:
                 self.vel_x = self.launch_dir[0] * Config.LAUNCH_SPEED
                 self.vel_y = self.launch_dir[1] * Config.LAUNCH_SPEED
@@ -362,38 +417,62 @@ class Player(Entity):
         if self.rope_length > Config.GRAPPLE_REEL_MIN_LENGTH:
             old_L            = self.rope_length
             self.rope_length = max(Config.GRAPPLE_REEL_MIN_LENGTH,
-                                   self.rope_length - Config.GRAPPLE_REEL_SPEED * time.dt)
+                                   self.rope_length - Config.GRAPPLE_REEL_SPEED * dt)
             self.angular_vel *= old_L / self.rope_length
 
         self.min_swing_y = min(self.min_swing_y, self.y)
 
-        alpha            = -(Config.GRAVITY * Config.GRAPPLE_SWING_MULT / self.rope_length) * math.sin(self.swing_angle + math.pi / 2)
-        self.angular_vel  = self.angular_vel * 0.999 + alpha * time.dt
-        self.swing_angle += self.angular_vel * time.dt
+        alpha = -(Config.GRAVITY * Config.GRAPPLE_SWING_MULT / self.rope_length) * \
+                math.sin(self.swing_angle + math.pi / 2)
+        # 0.999 per tick was tuned at ~60 fps; keep the same decay per second
+        self.angular_vel  = self.angular_vel * (0.999 ** (dt * 60)) + alpha * dt
+        self.swing_angle += self.angular_vel * dt
         self.x = anchor.x + self.rope_length * math.cos(self.swing_angle)
         self.y = anchor.y + self.rope_length * math.sin(self.swing_angle)
-        state.update_rope(self, anchor)
 
+    # ── Collisions ─────────────────────────────────────────────────────────
     def _check_hits(self):
-        from game import trigger_death, collect_coin   # deferred to break circular import
+        w, h = self.hit_w, self.scale_y
 
-        hit = self.intersects()
-        if not hit.hit:
-            return
-        name = getattr(hit.entity, 'name', '')
-        if name == 'car':
-            car_top = hit.entity.y + hit.entity.scale_y / 2
+        for car in state.cars:
+            if not car.overlaps(self.x, self.y, w, h):
+                continue
+            car_top = car.y + car.h / 2
             if self.vel_y <= 0 and self.y - self.scale_y / 2 >= car_top - 0.4:
                 self.y               = car_top + self.scale_y / 2
                 self.vel_y           = 0.0
                 self.on_ground       = True
                 self.jumps_remaining = 2
             else:
-                trigger_death()
-        elif name == 'drone_projectile':
-            if not self.parry_active:
-                trigger_death()
-        elif name == 'charging_drone':
-            trigger_death()
-        elif name == 'coin':
-            collect_coin(hit.entity)
+                state.on_death()
+                return
+
+        for proj in list(state.drone_projectiles):
+            if proj.overlaps(self.x, self.y, w, h) and not self.parry_active:
+                state.on_death()
+                return
+
+        for drone in state.charging_drones:
+            if drone.drone_state != 'waiting' and drone.overlaps(self.x, self.y, w, h):
+                state.on_death()
+                return
+
+        for coin in list(state.coins_list):
+            if coin.overlaps(self.x, self.y, w, h):
+                state.on_coin(coin)
+
+    # ── Drawing ────────────────────────────────────────────────────────────
+    def draw(self, surf):
+        if self.grappling and self.grapple_anchor:
+            ax, ay = self.grapple_anchor.x, self.grapple_anchor.y
+            pygame.draw.line(surf, (60, 35, 10),
+                             (render.sx(self.x), render.sy(self.y)),
+                             (render.sx(ax), render.sy(ay)), max(2, round(0.3 * PPU)))
+
+        sprite = _sprite(self.anim_state, self.current_frame, self.face_dir < 0,
+                         self.ducking, self.tint)
+        surf.blit(sprite, render.world_rect(self.x, self.y, SPRITE_W, self.scale_y))
+
+        if state.show_hitboxes:
+            pygame.draw.rect(surf, (0, 255, 0),
+                             render.world_rect(self.x, self.y, self.hit_w, self.scale_y), 2)
