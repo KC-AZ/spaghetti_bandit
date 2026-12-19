@@ -1,0 +1,33 @@
+; Engine configuration file.
+; It's best edited using the editor UI, not directly, since the parameters are specific to the engine version.
+
+config_version=5
+
+[application]
+
+config/name="Spaghetti Bandit"
+run/main_scene="res://scenes/main.tscn"
+config/features=PackedStringArray("4.4", "GL Compatibility")
+
+[autoload]
+
+Config="*res://scripts/config.gd"
+GameState="*res://scripts/game_state.gd"
+Levels="*res://scripts/levels.gd"
+
+[display]
+
+window/size/viewport_width=1280
+window/size/viewport_height=720
+window/stretch/mode="canvas_items"
+window/stretch/aspect="keep"
+
+[physics]
+
+common/physics_ticks_per_second=120
+common/physics_interpolation=false
+
+[rendering]
+
+renderer/rendering_method="gl_compatibility"
+renderer/rendering_method.mobile="gl_compatibility"
